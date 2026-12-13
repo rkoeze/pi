@@ -1,5 +1,5 @@
 import { applyExifOrientation } from "./exif-orientation.ts";
-import { loadPhoton } from "./photon.ts";
+import { loadPhoton, type PhotonImageType } from "./photon.ts";
 
 export interface ImageResizeOptions {
 	maxWidth?: number; // Default: 2000
@@ -38,19 +38,29 @@ const DEFAULT_OPTIONS: Required<ImageResizeOptions> = {
 	jpegQuality: 80,
 };
 
-interface EncodedCandidate {
-	data: string;
-	encodedSize: number;
-	mimeType: string;
+const FALLBACK_JPEG_QUALITIES = [85, 70, 55, 40];
+
+function base64Length(bytes: Uint8Array): number {
+	return Math.ceil(bytes.byteLength / 3) * 4;
 }
 
-function encodeCandidate(buffer: Uint8Array, mimeType: string): EncodedCandidate {
-	const data = Buffer.from(buffer).toString("base64");
-	return {
-		data,
-		encodedSize: Buffer.byteLength(data, "utf-8"),
-		mimeType,
-	};
+function selectEncoding(
+	image: PhotonImageType,
+	{ jpegQuality, maxBytes }: Required<ImageResizeOptions>,
+): { bytes: Uint8Array; mimeType: string } | null {
+	const png = image.get_bytes();
+	const jpeg = image.get_bytes_jpeg(jpegQuality);
+	const pngSize = base64Length(png);
+	const jpegSize = base64Length(jpeg);
+	if (pngSize <= jpegSize && pngSize < maxBytes) return { bytes: png, mimeType: "image/png" };
+	if (jpegSize < maxBytes) return { bytes: jpeg, mimeType: "image/jpeg" };
+
+	for (const quality of FALLBACK_JPEG_QUALITIES) {
+		if (quality === jpegQuality) continue;
+		const bytes = image.get_bytes_jpeg(quality);
+		if (base64Length(bytes) < maxBytes) return { bytes, mimeType: "image/jpeg" };
+	}
+	return null;
 }
 
 /**
@@ -63,7 +73,7 @@ function encodeCandidate(buffer: Uint8Array, mimeType: string): EncodedCandidate
  * Strategy for staying under maxBytes:
  * 1. First resize to maxWidth/maxHeight
  * 2. Try both PNG and JPEG formats, pick the smaller one
- * 3. If still too large, try JPEG with decreasing quality
+ * 3. If still too large, try the remaining JPEG qualities in order until one fits
  * 4. If still too large, progressively reduce dimensions until 1x1
  */
 export async function resizeImageInProcess(
@@ -72,7 +82,7 @@ export async function resizeImageInProcess(
 	options?: ImageResizeOptions,
 ): Promise<ResizedImage | null> {
 	const opts = { ...DEFAULT_OPTIONS, ...options };
-	const inputBase64Size = Math.ceil(inputBytes.byteLength / 3) * 4;
+	const inputBase64Size = base64Length(inputBytes);
 
 	const photon = await loadPhoton();
 	if (!photon) {
@@ -115,33 +125,18 @@ export async function resizeImageInProcess(
 			targetHeight = opts.maxHeight;
 		}
 
-		function tryEncodings(width: number, height: number, jpegQualities: number[]): EncodedCandidate[] {
-			const resized = photon!.resize(image!, width, height, photon!.SamplingFilter.Lanczos3);
-
-			try {
-				const candidates: EncodedCandidate[] = [encodeCandidate(resized.get_bytes(), "image/png")];
-				for (const quality of jpegQualities) {
-					candidates.push(encodeCandidate(resized.get_bytes_jpeg(quality), "image/jpeg"));
-				}
-				return candidates;
-			} finally {
-				resized.free();
-			}
-		}
-
-		const qualitySteps = Array.from(new Set([opts.jpegQuality, 85, 70, 55, 40]));
 		let currentWidth = targetWidth;
 		let currentHeight = targetHeight;
 
 		while (true) {
-			const [png, jpeg, ...lowerQualityJpegs] = tryEncodings(currentWidth, currentHeight, qualitySteps);
-			// Prefer the smaller of PNG and JPEG at the configured quality; lower JPEG quality only if neither fits.
-			const preferred = jpeg && jpeg.encodedSize < png.encodedSize ? [jpeg, png] : [png, jpeg];
-			for (const candidate of [...preferred, ...lowerQualityJpegs]) {
-				if (candidate && candidate.encodedSize < opts.maxBytes) {
+			const resized = photon.resize(image, currentWidth, currentHeight, photon.SamplingFilter.Lanczos3);
+			try {
+				const candidate = selectEncoding(resized, opts);
+				if (candidate) {
+					const { bytes, mimeType } = candidate;
 					return {
-						data: candidate.data,
-						mimeType: candidate.mimeType,
+						data: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64"),
+						mimeType,
 						originalWidth,
 						originalHeight,
 						width: currentWidth,
@@ -149,6 +144,8 @@ export async function resizeImageInProcess(
 						wasResized: true,
 					};
 				}
+			} finally {
+				resized.free();
 			}
 
 			if (currentWidth === 1 && currentHeight === 1) {

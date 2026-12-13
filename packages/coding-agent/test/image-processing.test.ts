@@ -2,7 +2,7 @@
  * Tests for image processing utilities using Photon.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { convertToPng, loadPngTranscoder } from "../src/utils/image-convert.ts";
 import { formatDimensionNote, resizeImage } from "../src/utils/image-resize.ts";
 import { resizeImageInProcess } from "../src/utils/image-resize-core.ts";
@@ -203,6 +203,17 @@ describe("resizeImage", () => {
 		expect(result!.mimeType).toBe("image/jpeg");
 		expect(result!.width).toBe(1000);
 		expect(result!.data.length).toBeLessThan(Math.ceil(input.byteLength / 3) * 4 * 2);
+	});
+
+	it("should not try fallback JPEG qualities once an encoding fits", async () => {
+		const { PhotonImage } = (await loadPhoton())!;
+		const jpeg = vi.spyOn(PhotonImage.prototype, "get_bytes_jpeg");
+		onTestFinished(() => jpeg.mockRestore());
+
+		const result = await resizeImageInProcess(imageBytes(TINY_PNG), "image/png", { maxWidth: 1 });
+
+		expect(result?.wasResized).toBe(true);
+		expect(jpeg).toHaveBeenCalledTimes(1);
 	});
 
 	it("should handle JPEG input", async () => {
